@@ -1,0 +1,930 @@
+diff --git a/apps/Settings.tsx b/apps/Settings.tsx
+index f2e2d17..ef75601 100644
+--- a/apps/Settings.tsx
++++ b/apps/Settings.tsx
+@@ -1,4 +1,5 @@
+ import BackupProgressDialog from '../components/settings/BackupProgressDialog';
++import ImageApiSettings from '../components/settings/ImageApiSettings';
+ import { ApiInput, ApiTextarea, ApiSecretInput } from '../components/settings/ApiInput';
+ import AwarenessSwitch from '../components/settings/AwarenessSwitch';
+ import { listUserSpaces } from '../utils/userSpaces';
+@@ -22,6 +23,7 @@ import DialogueApiFields from '../components/settings/DialogueApiFields';
+ import DemoModelRow from '../components/settings/DemoModelRow';
+ import { pickDialogueApi } from '../utils/characterApi';
+ import { isVisionApiReady } from '../utils/visionApi';
++import { isImageApiReady } from '../utils/imageApi';
+ import { llmApiType, normalizeLlmBaseUrl, type LlmApiType } from '../utils/llmEndpoint';
+ import { fetchLlm } from '../utils/anthropicApi';
+ import ModelPicker from '../components/settings/ModelPicker';
+@@ -1081,7 +1083,7 @@ const Settings: React.FC = () => {
+   const [exportUserScope, setExportUserScope] = useState<'current' | 'all'>('current');
+   // 卡片内页签：备份默认打开已在用的那一侧
+   const [backupTab, setBackupTab] = useState<'local' | 'cloud'>(() => cloudBackupConfig.enabled ? 'cloud' : 'local');
+-  const [apiTab, setApiTab] = useState<'chat' | 'vision' | 'video' | 'logs'>(entry === 'vision' || entry === 'video' ? entry : 'chat');
++  const [apiTab, setApiTab] = useState<'chat' | 'vision' | 'image' | 'video' | 'logs'>(entry === 'vision' || entry === 'video' ? entry : 'chat');
+   const [videoFocus, setVideoFocus] = useState<CompanionVideoProvider>();
+   const [voiceFocus, setVoiceFocus] = useState<{ provider?: TtsProvider }>();
+   const [voiceTab, setVoiceTab] = useState<'voice' | 'song'>('voice');
+@@ -2857,7 +2859,7 @@ const Settings: React.FC = () => {
+             onFocusRequest={detail => setApiTab(detail === 'logs' ? 'logs' : 'chat')}
+         >
+             <SettingsTabs prefix="settings-api" label="API 类型" selected={apiTab} onSelect={setApiTab}
+-                tabs={[{ id: 'chat', label: '对话' }, { id: 'vision', label: isVisionApiReady(apiConfig.visionApi) ? '识图 · 已接入' : '识图 · 未接入' }, { id: 'video', label: '视频理解' }, { id: 'logs', label: 'API 调用记录' }]}>
++                tabs={[{ id: 'chat', label: '对话' }, { id: 'vision', label: isVisionApiReady(apiConfig.visionApi) ? '识图 · 已接入' : '识图 · 未接入' }, { id: 'image', label: isImageApiReady(apiConfig.imageApi) ? '生图 · 已接入' : '生图 · 未接入' }, { id: 'video', label: '视频理解' }, { id: 'logs', label: 'API 调用记录' }]}>
+             {apiTab === 'chat' ? (
+               <div className="api-connection-compact">
+                 <ApiSlotEditor
+@@ -2882,7 +2884,7 @@ const Settings: React.FC = () => {
+                   当前使用独立模型的角色为：{characters.filter(c => c.dialogueApi).map(c => c.name).join('、') || '暂无'}
+                 </p>
+               </div>
+-            ) : apiTab === 'video' ? <div data-companion-video><CompanionVideoSettings key={videoFocus} initialProvider={videoFocus} api={apiConfig}
++            ) : apiTab === 'image' ? <ImageApiSettings /> : apiTab === 'video' ? <div data-companion-video><CompanionVideoSettings key={videoFocus} initialProvider={videoFocus} api={apiConfig}
+               saveVideoApi={config => updateApiConfig(videoProfilePatch(apiConfig, config))}/></div> : apiTab === 'logs' ? <ApiCallLogModal embedded isOpen onClose={() => setApiTab('chat')} /> : (
+               <div data-vision-settings className="api-connection-compact">
+                 <div className="rounded-2xl border border-slate-200 bg-white p-3.5">
+diff --git a/components/settings/ImageApiSettings.tsx b/components/settings/ImageApiSettings.tsx
+new file mode 100644
+index 0000000..1669903
+--- /dev/null
++++ b/components/settings/ImageApiSettings.tsx
+@@ -0,0 +1,435 @@
++import React, { useEffect, useMemo, useRef, useState } from 'react';
++import { useOS } from '../../context/OSContext';
++import { DB } from '../../utils/db';
++import type { ImageApiConfig } from '../../types';
++import { ApiInput, ApiSecretInput, ApiTextarea } from './ApiInput';
++import { putImageBlob } from '../../utils/blobRef';
++import {
++  DEFAULT_IMAGE_API_SIZE,
++  IMAGE_API_SIZE_OPTIONS,
++  buildThreeViewPrompt,
++  compressImageFile,
++  fetchImageApiModels,
++  generateImage,
++  isImageApiReady,
++  normalizeImageApiConfig,
++  readImageWorkshopDraft,
++  writeImageWorkshopDraft,
++  type ImageGenerationResult,
++  type ImageWorkshopDraft,
++} from '../../utils/imageApi';
++
++const VIEW_LABELS = ['正面', '侧面', '背面'] as const;
++
++const fieldLabel = 'text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1';
++const inputClass = 'w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all';
++
++/**
++ * 设置 → API 配置 → 生图
++ *
++ * 上半截是 OpenAI 兼容的生图通道（URL / Key / 模型），下半截是「人物三视图」工作台：
++ * 选角色、写提示词、传三视图参考图，直接出一张图。配置跟着 apiConfig 走（会进备份），
++ * 工作台草稿（角色 / 提示词 / 参考图）单独存 localStorage，不污染 apiConfig。
++ */
++export default function ImageApiSettings() {
++  const { apiConfig, updateApiConfig, characters, addToast, updateCharacter } = useOS();
++  const stored = useMemo(() => normalizeImageApiConfig(apiConfig.imageApi), [apiConfig.imageApi]);
++
++  const [baseUrl, setBaseUrl] = useState(stored.baseUrl);
++  const [apiKey, setApiKey] = useState(stored.apiKey);
++  const [model, setModel] = useState(stored.model);
++  const [size, setSize] = useState(stored.size || DEFAULT_IMAGE_API_SIZE);
++  const [models, setModels] = useState<string[]>([]);
++  const [loadingModels, setLoadingModels] = useState(false);
++  const [status, setStatus] = useState('');
++
++  const [draft, setDraft] = useState<ImageWorkshopDraft>(() => readImageWorkshopDraft());
++  const [generating, setGenerating] = useState(false);
++  const [result, setResult] = useState<ImageGenerationResult | null>(null);
++  const [errorText, setErrorText] = useState('');
++  const [busyAction, setBusyAction] = useState<'album' | 'avatar' | null>(null);
++
++  const fileInputs = useRef<Array<HTMLInputElement | null>>([]);
++  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
++  const latestConfig = useRef<ImageApiConfig>(stored);
++  const abortRef = useRef<AbortController | null>(null);
++
++  useEffect(() => { writeImageWorkshopDraft(draft); }, [draft]);
++
++  useEffect(() => () => {
++    if (saveTimer.current) clearTimeout(saveTimer.current);
++    abortRef.current?.abort();
++  }, []);
++
++  /** 改一个字段就落一次盘（400ms 防抖），切页签不会丢。 */
++  const scheduleSave = (patch: Partial<ImageApiConfig>) => {
++    latestConfig.current = normalizeImageApiConfig({ ...latestConfig.current, ...patch });
++    if (saveTimer.current) clearTimeout(saveTimer.current);
++    saveTimer.current = setTimeout(() => {
++      saveTimer.current = null;
++      const next = latestConfig.current;
++      const blank = !next.baseUrl && !next.apiKey && !next.model;
++      updateApiConfig({ imageApi: blank ? undefined : { ...next, enabled: true } });
++      setStatus(blank ? '' : '已自动保存');
++      if (!blank) setTimeout(() => setStatus(prev => (prev === '已自动保存' ? '' : prev)), 1800);
++    }, 400);
++  };
++
++  const patchConfig = (patch: Partial<ImageApiConfig>) => {
++    if ('baseUrl' in patch) setBaseUrl(patch.baseUrl ?? '');
++    if ('apiKey' in patch) setApiKey(patch.apiKey ?? '');
++    if ('model' in patch) setModel(patch.model ?? '');
++    if ('size' in patch) setSize(patch.size ?? DEFAULT_IMAGE_API_SIZE);
++    scheduleSave(patch);
++  };
++
++  const effectiveConfig: Partial<ImageApiConfig> = { baseUrl, apiKey, model, size };
++  const ready = isImageApiReady(effectiveConfig);
++
++  const handleFetchModels = async () => {
++    if (!baseUrl.trim()) { setStatus('请先填写接口地址'); return; }
++    setLoadingModels(true);
++    setStatus('正在拉取模型列表…');
++    try {
++      const list = await fetchImageApiModels(effectiveConfig);
++      if (list.length === 0) { setStatus('模型列表为空，或该中转不支持 /models'); return; }
++      setModels(list);
++      if (!model || !list.includes(model)) patchConfig({ model: list[0] });
++      // 顺手把 Key 校验结果留给用户看
++      setStatus(`连接正常，共 ${list.length} 个模型`);
++    } catch (error: any) {
++      setStatus(`拉取失败：${error?.message || '网络或鉴权异常'}`);
++    } finally {
++      setLoadingModels(false);
++    }
++  };
++
++  const handleUpload = async (index: number, file?: File) => {
++    if (!file) return;
++    try {
++      const dataUrl = await compressImageFile(file);
++      setDraft(prev => {
++        const refs = [...prev.refs];
++        refs[index] = dataUrl;
++        return { ...prev, refs };
++      });
++    } catch {
++      addToast('图片读取失败，换一张试试', 'error');
++    }
++  };
++
++  const hasReference = draft.refs.some(Boolean);
++  const selectedChar = characters.find(c => c.id === draft.charId);
++
++  const handleGenerate = async () => {
++    if (generating) return;
++    if (!ready) { setErrorText('先在上面把接口地址和模型填好'); return; }
++    const prompt = draft.prompt.trim() || buildThreeViewPrompt(selectedChar, hasReference);
++    if (!draft.prompt.trim()) setDraft(prev => ({ ...prev, prompt }));
++    setGenerating(true);
++    setErrorText('');
++    setResult(null);
++    const controller = new AbortController();
++    abortRef.current = controller;
++    try {
++      const image = await generateImage({ ...effectiveConfig }, {
++        prompt,
++        size,
++        referenceImages: draft.refs.filter(Boolean),
++        signal: controller.signal,
++      });
++      setResult(image);
++    } catch (error: any) {
++      if (error?.name === 'AbortError') setErrorText('已取消');
++      else setErrorText(`出图失败：${error?.message || '未知错误'}`);
++    } finally {
++      setGenerating(false);
++      abortRef.current = null;
++    }
++  };
++
++  const toBlob = async (image: ImageGenerationResult): Promise<Blob> => {
++    if (image.kind === 'data') return (await fetch(image.url)).blob();
++    const response = await fetch(image.url);
++    if (!response.ok) throw new Error(`图片下载失败 HTTP ${response.status}`);
++    return await response.blob();
++  };
++
++  const handleSaveToAlbum = async () => {
++    if (!result || busyAction) return;
++    if (!draft.charId) { addToast('先选一个角色，再存进 ta 的相册', 'error'); return; }
++    setBusyAction('album');
++    try {
++      const token = await putImageBlob(await toBlob(result));
++      await DB.saveGalleryImage({
++        id: `img_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
++        charId: draft.charId,
++        url: token,
++        timestamp: Date.now(),
++      });
++      addToast('已存进相册', 'success');
++    } catch (error: any) {
++      addToast(`存相册失败：${error?.message || '未知错误'}`, 'error');
++    } finally {
++      setBusyAction(null);
++    }
++  };
++
++  const handleSetAvatar = async () => {
++    if (!result || !selectedChar || busyAction) return;
++    setBusyAction('avatar');
++    try {
++      const token = await putImageBlob(await toBlob(result));
++      await updateCharacter(selectedChar.id, { avatar: token });
++      addToast(`已设为「${selectedChar.name}」的头像`, 'success');
++    } catch (error: any) {
++      addToast(`设置头像失败：${error?.message || '未知错误'}`, 'error');
++    } finally {
++      setBusyAction(null);
++    }
++  };
++
++  const handleDownload = () => {
++    if (!result) return;
++    const link = document.createElement('a');
++    link.href = result.url;
++    link.download = `${selectedChar?.name || 'sully'}-三视图-${Date.now()}.png`;
++    link.rel = 'noopener';
++    document.body.appendChild(link);
++    link.click();
++    link.remove();
++  };
++
++  return (
++    <div data-image-api className="api-connection-compact space-y-4">
++      {/* ① 连接配置 */}
++      <div className="rounded-2xl border border-slate-200 bg-white p-3.5 space-y-3">
++        <div className="flex items-center justify-between gap-3">
++          <div>
++            <div className="text-xs font-bold text-slate-600">生图 API</div>
++            <p className="text-[10px] text-slate-400 mt-1 leading-relaxed">
++              OpenAI 兼容接口（<code>/images/generations</code>，带参考图时走 <code>/images/edits</code>）。
++              和其它 API 一样只在本机使用。
++            </p>
++          </div>
++          <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${ready ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-100 text-slate-400'}`}>
++            {ready ? '已配置' : '未配置'}
++          </span>
++        </div>
++
++        <div>
++          <label className={fieldLabel}>接口地址 Base URL</label>
++          <ApiInput
++            value={baseUrl}
++            onChange={e => patchConfig({ baseUrl: e.target.value })}
++            placeholder="https://api.openai.com/v1"
++            className={inputClass}
++            aria-label="生图接口地址"
++          />
++        </div>
++
++        <div>
++          <label className={fieldLabel}>API Key</label>
++          <ApiSecretInput
++            name="image-api-key"
++            value={apiKey}
++            onApply={next => patchConfig({ apiKey: next })}
++            placeholder="sk-...（本地地址可留空）"
++            className={inputClass}
++          />
++        </div>
++
++        <div>
++          <label className={fieldLabel}>模型</label>
++          <div className="flex items-stretch gap-2">
++            <ApiInput
++              value={model}
++              onChange={e => patchConfig({ model: e.target.value })}
++              placeholder="gpt-image-1 / seedream-3.0 / flux-dev …"
++              className={inputClass}
++              aria-label="生图模型"
++            />
++            <button
++              type="button"
++              onClick={handleFetchModels}
++              disabled={loadingModels}
++              className="shrink-0 rounded-xl bg-slate-100 px-3 text-[11px] font-bold text-slate-600 transition active:scale-95 disabled:opacity-50"
++            >
++              {loadingModels ? '拉取中…' : '拉取模型'}
++            </button>
++          </div>
++          {models.length > 0 && (
++            <select
++              value={models.includes(model) ? model : ''}
++              onChange={e => e.target.value && patchConfig({ model: e.target.value })}
++              className="mt-2 w-full rounded-xl border border-slate-200/60 bg-white/50 px-3 py-2 text-xs focus:bg-white transition-all"
++              aria-label="从模型列表选择"
++            >
++              <option value="">从拉取到的模型里选…</option>
++              {models.map(name => <option key={name} value={name}>{name}</option>)}
++            </select>
++          )}
++        </div>
++
++        <div>
++          <label className={fieldLabel}>出图尺寸</label>
++          <select
++            value={size}
++            onChange={e => patchConfig({ size: e.target.value })}
++            className="w-full rounded-xl border border-slate-200/60 bg-white/50 px-3 py-2.5 text-sm focus:bg-white transition-all"
++            aria-label="出图尺寸"
++          >
++            {IMAGE_API_SIZE_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
++          </select>
++        </div>
++
++        {status && <div className="text-[11px] text-slate-500 bg-slate-50 rounded-xl px-3 py-2 break-words">{status}</div>}
++      </div>
++
++      {/* ② 角色 + 提示词 */}
++      <div className="rounded-2xl border border-slate-200 bg-white p-3.5 space-y-3">
++        <div>
++          <label className={fieldLabel}>角色</label>
++          <div className="flex items-stretch gap-2">
++            <select
++              value={draft.charId}
++              onChange={e => setDraft(prev => ({ ...prev, charId: e.target.value }))}
++              className="min-w-0 flex-1 rounded-xl border border-slate-200/60 bg-white/50 px-3 py-2.5 text-sm focus:bg-white transition-all"
++              aria-label="选择角色"
++            >
++              <option value="">不指定角色</option>
++              {characters.map(char => <option key={char.id} value={char.id}>{char.name}</option>)}
++            </select>
++            <button
++              type="button"
++              onClick={() => setDraft(prev => ({ ...prev, prompt: buildThreeViewPrompt(characters.find(c => c.id === prev.charId), prev.refs.some(Boolean)) }))}
++              className="shrink-0 rounded-xl bg-slate-100 px-3 text-[11px] font-bold text-slate-600 transition active:scale-95"
++            >
++              按角色填提示词
++            </button>
++          </div>
++        </div>
++
++        <div>
++          <label className={fieldLabel}>提示词</label>
++          <ApiTextarea
++            value={draft.prompt}
++            onChange={e => setDraft(prev => ({ ...prev, prompt: e.target.value }))}
++            rows={5}
++            placeholder="描述你想要的画面：人物的三视图、构图、画风、光影…留空会按所选角色自动生成一段三视图提示词"
++            className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-3 text-sm leading-relaxed focus:bg-white transition-all resize-y"
++            aria-label="生图提示词"
++          />
++        </div>
++      </div>
++
++      {/* ③ 三视图 */}
++      <div className="rounded-2xl border border-slate-200 bg-white p-3.5">
++        <div className="flex items-center justify-between gap-2">
++          <div className="text-xs font-bold text-slate-600">人物三视图</div>
++          <span className="text-[10px] text-slate-400">{draft.refs.filter(Boolean).length}/3 已上传</span>
++        </div>
++        <p className="mt-1 text-[10px] text-slate-400 leading-relaxed">
++          上传正面 / 侧面 / 背面参考图，出图时会一起发给模型（走 <code>/images/edits</code>）。
++          不传就是纯文生图。
++        </p>
++        <div className="mt-3 grid grid-cols-3 gap-2" style={{ maxWidth: 420 }}>
++          {VIEW_LABELS.map((label, index) => {
++            const value = draft.refs[index];
++            return (
++              <div key={label} className="relative">
++                <button
++                  type="button"
++                  onClick={() => fileInputs.current[index]?.click()}
++                  className="group relative block aspect-[3/4] w-full overflow-hidden rounded-xl border border-dashed border-slate-300 bg-slate-50/70 transition active:scale-[0.98]"
++                  aria-label={`上传${label}参考图`}
++                >
++                  {value ? (
++                    <>
++                      <img src={value} alt={`${label}参考图`} className="h-full w-full object-cover" />
++                      <span className="absolute inset-x-0 bottom-0 bg-black/45 py-0.5 text-[10px] font-bold text-white">{label}</span>
++                    </>
++                  ) : (
++                    <span className="flex h-full w-full flex-col items-center justify-center gap-1 text-[10px] text-slate-400">
++                      <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="h-5 w-5">
++                        <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
++                      </svg>
++                      {label}
++                    </span>
++                  )}
++                </button>
++                {value && (
++                  <button
++                    type="button"
++                    onClick={() => setDraft(prev => {
++                      const refs = [...prev.refs];
++                      refs[index] = '';
++                      return { ...prev, refs };
++                    })}
++                    className="absolute right-1 top-1 rounded-full bg-black/55 px-1.5 py-0.5 text-[10px] font-bold text-white"
++                    aria-label={`移除${label}参考图`}
++                  >
++                    ✕
++                  </button>
++                )}
++                <input
++                  ref={el => { fileInputs.current[index] = el; }}
++                  type="file"
++                  accept="image/*"
++                  className="hidden"
++                  onChange={e => {
++                    void handleUpload(index, e.target.files?.[0]);
++                    e.target.value = '';
++                  }}
++                />
++              </div>
++            );
++          })}
++        </div>
++      </div>
++
++      {/* ④ 生成 */}
++      <div className="space-y-2" style={{ maxWidth: 420 }}>
++        <button
++          type="button"
++          onClick={handleGenerate}
++          disabled={generating || !ready}
++          className="w-full rounded-xl bg-primary py-3 text-sm font-bold text-white shadow-sm transition active:scale-[0.98] disabled:opacity-50"
++        >
++          {generating ? '正在生成…（大图可能要一两分钟）' : hasReference ? '按三视图生成' : '生成图片'}
++        </button>
++        {generating && (
++          <button
++            type="button"
++            onClick={() => abortRef.current?.abort()}
++            className="w-full rounded-xl bg-slate-100 py-2 text-xs font-bold text-slate-500 transition active:scale-[0.98]"
++          >
++            取消
++          </button>
++        )}
++        {errorText && <p className="text-[11px] text-rose-500 break-words px-1">{errorText}</p>}
++
++        {result && (
++          <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
++            <img src={result.url} alt="生成结果" className="mx-auto w-full rounded-xl object-contain" style={{ maxHeight: '70vh', maxWidth: 420 }} />
++            <div className="mx-auto grid w-full grid-cols-3 gap-2" style={{ maxWidth: 420 }}>
++              <button type="button" onClick={handleSaveToAlbum} disabled={busyAction !== null}
++                className="rounded-xl bg-slate-100 py-2 text-[11px] font-bold text-slate-600 transition active:scale-95 disabled:opacity-50">
++                {busyAction === 'album' ? '保存中…' : '存进相册'}
++              </button>
++              <button type="button" onClick={handleSetAvatar} disabled={busyAction !== null || !selectedChar}
++                className="rounded-xl bg-slate-100 py-2 text-[11px] font-bold text-slate-600 transition active:scale-95 disabled:opacity-50">
++                {busyAction === 'avatar' ? '设置中…' : '设为头像'}
++              </button>
++              <button type="button" onClick={handleDownload}
++                className="rounded-xl bg-slate-100 py-2 text-[11px] font-bold text-slate-600 transition active:scale-95">
++                下载
++              </button>
++            </div>
++            {!selectedChar && <p className="text-[10px] text-slate-400 px-1">选一个角色后可以把结果存进相册或直接设为头像。</p>}
++          </div>
++        )}
++      </div>
++    </div>
++  );
++}
+\ No newline at end of file
+diff --git a/types.ts b/types.ts
+index 34218d5..dd153d1 100644
+--- a/types.ts
++++ b/types.ts
+@@ -409,6 +409,19 @@ export interface VisionApiConfig {
+   presetFp?: string;
+ }
+ 
++/**
++ * 生图 API（OpenAI 兼容 images/generations 与 images/edits）。
++ * 只在「设置 → API 配置 → 生图」里自己用，不进入任何聊天请求。
++ */
++export interface ImageApiConfig {
++  enabled?: boolean;
++  baseUrl: string;
++  apiKey: string;
++  model: string;
++  /** 出图尺寸，如 1024x1024 / 1536x1024。 */
++  size?: string;
++}
++
+ /** A complete dialogue endpoint, separate from TTS/vision configuration. */
+ export type DialogueApiConfig = Pick<APIConfig, 'baseUrl' | 'apiKey' | 'model' | 'stream' | 'temperature' | 'maxTokens' | 'apiType'> & {
+   /** 绑定的预设 ID；存在且指纹匹配时实时解析该预设的最新配置。 */
+@@ -428,6 +441,8 @@ export interface APIConfig {
+   apiKey: string;
+   // 可选识图中转：给不支持 image_url 的主模型补视觉能力。
+   visionApi?: VisionApiConfig;
++  /** 生图 API（设置 → API 配置 → 生图）。和识图一样是独立通道，不跟随对话预设。 */
++  imageApi?: ImageApiConfig;
+   companionVideoApi?: CompanionVideoApiConfig;
+   companionVideoProfiles?: Partial<Record<NonNullable<CompanionVideoApiConfig['provider']>, CompanionVideoApiConfig>>;
+   companionVideoProvider?: CompanionVideoApiConfig['provider'];
+diff --git a/utils/imageApi.test.ts b/utils/imageApi.test.ts
+new file mode 100644
+index 0000000..ac49b41
+--- /dev/null
++++ b/utils/imageApi.test.ts
+@@ -0,0 +1,84 @@
++import { describe, expect, it } from 'vitest';
++import type { CharacterProfile } from '../types';
++import {
++  DEFAULT_IMAGE_API_SIZE,
++  buildThreeViewPrompt,
++  isImageApiReady,
++  normalizeImageApiConfig,
++  pickImageFromResponse,
++} from './imageApi';
++
++describe('生图 API 配置', () => {
++  it('缺省值：未启用、默认横图尺寸', () => {
++    expect(normalizeImageApiConfig(undefined)).toEqual({
++      enabled: false,
++      baseUrl: '',
++      apiKey: '',
++      model: '',
++      size: DEFAULT_IMAGE_API_SIZE,
++    });
++  });
++
++  it('地址去掉尾部斜杠，模型去掉零宽字符', () => {
++    const config = normalizeImageApiConfig({ baseUrl: ' https://api.example.com/v1// ', model: 'seedream\u200b' });
++    expect(config.baseUrl).toBe('https://api.example.com/v1');
++    expect(config.model).toBe('seedream');
++  });
++
++  it('地址与模型齐全即可用；本地地址允许不填 Key', () => {
++    expect(isImageApiReady({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk-1', model: 'gpt-image-1' })).toBe(true);
++    expect(isImageApiReady({ baseUrl: 'https://api.example.com/v1', apiKey: '', model: 'gpt-image-1' })).toBe(false);
++    expect(isImageApiReady({ baseUrl: 'http://127.0.0.1:7860/v1', apiKey: '', model: 'sd-xl' })).toBe(true);
++    expect(isImageApiReady({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk-1', model: '' })).toBe(false);
++  });
++});
++
++describe('响应解析', () => {
++  it('b64_json 补成 data URL', () => {
++    expect(pickImageFromResponse({ data: [{ b64_json: 'QUJD' }] })).toMatchObject({
++      url: 'data:image/png;base64,QUJD',
++      kind: 'data',
++    });
++  });
++
++  it('url 原样返回', () => {
++    expect(pickImageFromResponse({ data: [{ url: 'https://cdn.example.com/a.png' }] })).toMatchObject({
++      url: 'https://cdn.example.com/a.png',
++      kind: 'url',
++    });
++  });
++
++  it('兼容中转自造的 images / output 字段', () => {
++    expect(pickImageFromResponse({ images: ['https://cdn.example.com/b.png'] })?.url).toBe('https://cdn.example.com/b.png');
++    expect(pickImageFromResponse({ output: [{ url: 'https://cdn.example.com/c.png' }] })?.url).toBe('https://cdn.example.com/c.png');
++  });
++
++  it('没有图时返回 null，不瞎猜', () => {
++    expect(pickImageFromResponse({ data: [] })).toBeNull();
++    expect(pickImageFromResponse({ error: { message: 'quota' } })).toBeNull();
++    expect(pickImageFromResponse(null)).toBeNull();
++  });
++});
++
++describe('三视图提示词', () => {
++  const char = {
++    name: '沈半闲',
++    description: '青衫书生，束发，腰悬旧剑。',
++    systemPrompt: '',
++  } as unknown as CharacterProfile;
++
++  it('带上角色名与设定，并写明三视图要求', () => {
++    const prompt = buildThreeViewPrompt(char, false);
++    expect(prompt).toContain('沈半闲');
++    expect(prompt).toContain('青衫书生');
++    expect(prompt).toContain('正面、侧面、背面');
++    expect(prompt).not.toContain('参考图');
++  });
++
++  it('有参考图时追加一致性要求；没有角色也能出提示词', () => {
++    expect(buildThreeViewPrompt(char, true)).toContain('参考图');
++    const generic = buildThreeViewPrompt(undefined, false);
++    expect(generic).toContain('三视图');
++    expect(generic).not.toContain('角色「');
++  });
++});
+\ No newline at end of file
+diff --git a/utils/imageApi.ts b/utils/imageApi.ts
+new file mode 100644
+index 0000000..04bb0da
+--- /dev/null
++++ b/utils/imageApi.ts
+@@ -0,0 +1,312 @@
++import type { CharacterProfile, ImageApiConfig } from '../types';
++import { normalizeApiBaseUrl, normalizeApiCredential, normalizeApiModel } from './apiConfigNormalize';
++import { extractModelIds } from './modelList';
++import { formatApiErrorPayload, safeFetchJson } from './safeApi';
++
++/**
++ * 生图 API 的通用封装（OpenAI 兼容）。
++ *
++ * 只做两件事：把设置页填的 URL / Key / 模型变成一个能出图的请求；把各种
++ * 中转站五花八门的响应体统一成一张图（data URL 或 http(s) 链接）。
++ * 不参与聊天请求，也不会被 ContextBuilder 读到。
++ */
++
++export const IMAGE_API_SIZE_OPTIONS = [
++  { value: '1024x1024', label: '1024×1024 · 方图（头像 / 立绘）' },
++  { value: '1024x1536', label: '1024×1536 · 竖图（全身立绘）' },
++  { value: '1536x1024', label: '1536×1024 · 横图（三视图并排）' },
++  { value: '2048x2048', label: '2048×2048 · 方图（高清）' },
++] as const;
++
++export const DEFAULT_IMAGE_API_SIZE = '1536x1024';
++
++export const DEFAULT_IMAGE_API: ImageApiConfig = {
++  enabled: false,
++  baseUrl: '',
++  apiKey: '',
++  model: '',
++  size: DEFAULT_IMAGE_API_SIZE,
++};
++
++/** 本地 / 局域网地址允许不填 Key（和本地 Ollama、SD WebUI 转发一致）。 */
++const isLocalEndpoint = (url: string): boolean => {
++  try {
++    const host = new URL(url).hostname.toLowerCase();
++    return (
++      host === 'localhost' ||
++      host === '127.0.0.1' ||
++      host === '[::1]' ||
++      host === '0.0.0.0' ||
++      host.endsWith('.local') ||
++      /^192\.168\./.test(host) ||
++      /^10\./.test(host) ||
++      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
++    );
++  } catch {
++    return false;
++  }
++};
++
++export function normalizeImageApiConfig(config?: Partial<ImageApiConfig> | null): ImageApiConfig {
++  return {
++    enabled: config?.enabled === true,
++    baseUrl: normalizeApiBaseUrl(config?.baseUrl),
++    apiKey: normalizeApiCredential(config?.apiKey),
++    model: normalizeApiModel(config?.model),
++    size: normalizeApiModel(config?.size) || DEFAULT_IMAGE_API_SIZE,
++  };
++}
++
++/** 能不能直接拿这张配置去出图：地址 + 模型必备，Key 在本地地址下可省。 */
++export function isImageApiReady(config?: Partial<ImageApiConfig> | null): boolean {
++  const normalized = normalizeImageApiConfig(config);
++  if (!normalized.baseUrl || !normalized.model) return false;
++  return Boolean(normalized.apiKey) || isLocalEndpoint(normalized.baseUrl);
++}
++
++const authHeaders = (config: ImageApiConfig): Record<string, string> => {
++  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
++  if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
++  return headers;
++};
++
++/** 用户可能把整条 /images/generations 粘进来，也可能只粘到 /v1。 */
++const appendPath = (baseUrl: string, path: string): string => {
++  const base = baseUrl.replace(/\/+$/, '');
++  if (/\/images\/(generations|edits)$/i.test(base)) {
++    return base.replace(/\/images\/(generations|edits)$/i, path);
++  }
++  return `${base}${path}`;
++};
++
++/** 拉模型列表，用来做下拉选择；失败不影响手填。 */
++export async function fetchImageApiModels(config: Partial<ImageApiConfig>): Promise<string[]> {
++  const normalized = normalizeImageApiConfig(config);
++  if (!normalized.baseUrl) throw new Error('请先填写接口地址');
++  const data = await safeFetchJson(
++    `${normalized.baseUrl.replace(/\/+$/, '')}/models`,
++    { method: 'GET', headers: authHeaders(normalized) },
++    0,
++    30000,
++    { appId: 'settings', appName: '设置', purpose: '拉取生图模型' },
++  );
++  return extractModelIds(data);
++}
++
++export interface ImageGenerationRequest {
++  prompt: string;
++  size?: string;
++  quality?: string;
++  /** 三视图等参考图：data URL 或可公网访问的 http(s) 链接。有图时自动走 /images/edits。 */
++  referenceImages?: string[];
++  signal?: AbortSignal;
++}
++
++export interface ImageGenerationResult {
++  /** data URL 或 http(s) 链接，可直接塞 <img src>。 */
++  url: string;
++  kind: 'data' | 'url';
++  revisedPrompt?: string;
++}
++
++const dataUrlToBlob = (dataUrl: string): Blob => {
++  const [meta, payload] = dataUrl.split(',');
++  const mime = /data:([^;]+)/.exec(meta)?.[1] || 'image/png';
++  const binary = atob(payload || '');
++  const bytes = new Uint8Array(binary.length);
++  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
++  return new Blob([bytes], { type: mime });
++};
++
++/** 从各家响应体里抠出第一张图：OpenAI 的 data[0]，或中转站自造的 images / output。 */
++export function pickImageFromResponse(data: any): ImageGenerationResult | null {
++  const list: any[] = Array.isArray(data?.data)
++    ? data.data
++    : Array.isArray(data?.images)
++      ? data.images
++      : Array.isArray(data?.output)
++        ? data.output
++        : Array.isArray(data?.result)
++          ? data.result
++          : [];
++  const first = list[0];
++  const candidate = typeof first === 'string' ? first : first?.url || first?.image_url || first?.image;
++  const base64 = typeof first === 'object' && first
++    ? first.b64_json || first.base64 || first.image_base64
++    : undefined;
++  const revisedPrompt = (typeof first === 'object' && first?.revised_prompt) || data?.revised_prompt;
++  if (typeof base64 === 'string' && base64) {
++    return {
++      url: base64.startsWith('data:') ? base64 : `data:image/png;base64,${base64}`,
++      kind: 'data',
++      revisedPrompt: typeof revisedPrompt === 'string' ? revisedPrompt : undefined,
++    };
++  }
++  if (typeof candidate === 'string' && candidate) {
++    const isData = candidate.startsWith('data:');
++    if (isData || /^https?:\/\//i.test(candidate) || candidate.startsWith('/')) {
++      return {
++        url: candidate,
++        kind: isData ? 'data' : 'url',
++        revisedPrompt: typeof revisedPrompt === 'string' ? revisedPrompt : undefined,
++      };
++    }
++  }
++  if (typeof data?.url === 'string' && data.url) {
++    return { url: data.url, kind: 'url' };
++  }
++  return null;
++}
++
++/**
++ * 出图。有参考图走 /images/edits（multipart），否则走 /images/generations。
++ * 出图是计费接口：不自动重试，避免超时后重复扣费。
++ */
++export async function generateImage(
++  config: Partial<ImageApiConfig>,
++  request: ImageGenerationRequest,
++): Promise<ImageGenerationResult> {
++  const normalized = normalizeImageApiConfig(config);
++  if (!isImageApiReady(normalized)) {
++    throw new Error('请先在「设置 → API 配置 → 生图」填好接口地址和模型');
++  }
++  const prompt = request.prompt.trim();
++  if (!prompt) throw new Error('提示词不能为空');
++  const size = normalizeApiModel(request.size) || normalized.size || DEFAULT_IMAGE_API_SIZE;
++  const references = (request.referenceImages || []).filter(Boolean);
++  const meta = { appId: 'settings', appName: '设置', purpose: '生图' };
++
++  let data: any;
++  if (references.length > 0) {
++    const form = new FormData();
++    form.append('model', normalized.model);
++    form.append('prompt', prompt);
++    form.append('size', size);
++    form.append('n', '1');
++    references.forEach((ref, index) => {
++      if (ref.startsWith('data:')) {
++        form.append(references.length > 1 ? 'image[]' : 'image', dataUrlToBlob(ref), `reference-${index + 1}.png`);
++      } else {
++        // 远程链接：部分中转支持直接传 URL 字符串
++        form.append(references.length > 1 ? 'image[]' : 'image', ref);
++      }
++    });
++    data = await safeFetchJson(
++      appendPath(normalized.baseUrl, '/images/edits'),
++      {
++        method: 'POST',
++        headers: normalized.apiKey ? { Authorization: `Bearer ${normalized.apiKey}` } : undefined,
++        body: form,
++        signal: request.signal,
++      },
++      0,
++      240000,
++      meta,
++    );
++  } else {
++    const body: Record<string, unknown> = {
++      model: normalized.model,
++      prompt,
++      n: 1,
++      size,
++    };
++    if (request.quality) body.quality = request.quality;
++    data = await safeFetchJson(
++      appendPath(normalized.baseUrl, '/images/generations'),
++      {
++        method: 'POST',
++        headers: authHeaders(normalized),
++        body: JSON.stringify(body),
++        signal: request.signal,
++      },
++      0,
++      240000,
++      meta,
++    );
++  }
++
++  const image = pickImageFromResponse(data);
++  if (!image) {
++    throw new Error(`接口没有返回图片：${formatApiErrorPayload(data, 200)}`);
++  }
++  return image;
++}
++
++const readFileAsDataUrl = (file: File): Promise<string> => new Promise((resolve, reject) => {
++  const reader = new FileReader();
++  reader.onload = () => resolve(String(reader.result || ''));
++  reader.onerror = () => reject(new Error('图片读取失败'));
++  reader.readAsDataURL(file);
++});
++
++/** 压到最长边 1280、JPEG 0.82：三视图只是给模型看结构，不用原图那么大。 */
++export async function compressImageFile(file: File, maxEdge = 1280, quality = 0.82): Promise<string> {
++  const raw = await readFileAsDataUrl(file);
++  if (typeof document === 'undefined') return raw;
++  return new Promise<string>(resolve => {
++    const img = new Image();
++    img.onload = () => {
++      const scale = Math.min(1, maxEdge / Math.max(img.width, img.height));
++      const canvas = document.createElement('canvas');
++      canvas.width = Math.max(1, Math.round(img.width * scale));
++      canvas.height = Math.max(1, Math.round(img.height * scale));
++      const ctx = canvas.getContext('2d');
++      if (!ctx) { resolve(raw); return; }
++      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
++      try {
++        resolve(canvas.toDataURL('image/jpeg', quality));
++      } catch {
++        resolve(raw);
++      }
++    };
++    img.onerror = () => resolve(raw);
++    img.src = raw;
++  });
++}
++
++export const IMAGE_WORKSHOP_DRAFT_KEY = 'os_image_api_draft_v1';
++
++export interface ImageWorkshopDraft {
++  charId: string;
++  prompt: string;
++  /** [正面, 侧面, 背面]；空串表示该角度还没上传。 */
++  refs: string[];
++}
++
++export const emptyImageWorkshopDraft = (): ImageWorkshopDraft => ({ charId: '', prompt: '', refs: ['', '', ''] });
++
++export const readImageWorkshopDraft = (): ImageWorkshopDraft => {
++  try {
++    const parsed = JSON.parse(localStorage.getItem(IMAGE_WORKSHOP_DRAFT_KEY) || 'null');
++    if (!parsed || typeof parsed !== 'object') return emptyImageWorkshopDraft();
++    const refs = Array.isArray(parsed.refs) ? parsed.refs.slice(0, 3).map((v: unknown) => (typeof v === 'string' ? v : '')) : [];
++    return {
++      charId: typeof parsed.charId === 'string' ? parsed.charId : '',
++      prompt: typeof parsed.prompt === 'string' ? parsed.prompt : '',
++      refs: [refs[0] || '', refs[1] || '', refs[2] || ''],
++    };
++  } catch {
++    return emptyImageWorkshopDraft();
++  }
++};
++
++export const writeImageWorkshopDraft = (draft: ImageWorkshopDraft): void => {
++  try {
++    localStorage.setItem(IMAGE_WORKSHOP_DRAFT_KEY, JSON.stringify(draft));
++  } catch {
++    /* 配额满了就算了，草稿丢了不影响已填的 API */
++  }
++};
++
++/** 从角色档案拼一段三视图提示词；有参考图时额外提示保持一致性。 */
++export function buildThreeViewPrompt(char: CharacterProfile | undefined, hasReference: boolean): string {
++  const name = char?.name?.trim();
++  const persona = (char?.description || char?.systemPrompt || '').trim().replace(/\s+/g, ' ').slice(0, 500);
++  const head = name ? `角色「${name}」的人物三视图设定稿` : '人物三视图设定稿';
++  const lines = [
++    `${head}：同一角色的正面、侧面、背面三个视角并排展示，全身站姿，比例一致，白底纯色背景，清晰展示发型、服装与配饰细节，画风统一，不要文字与水印。`,
++  ];
++  if (persona) lines.push(`角色设定：${persona}`);
++  if (hasReference) lines.push('请严格按照已上传的三视图参考图保持角色外形、发型和服装一致，只补全缺失的视角与细节。');
++  return lines.join('\n');
++}
+\ No newline at end of file
